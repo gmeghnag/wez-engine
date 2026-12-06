@@ -119,13 +119,13 @@ class SpeculationController {
       0.85, 0.80, 0.78, 0.75, 0.72, 0.70, 0.68};
   // Step time of width T = 1..8 relative to T = 8 with DFlash2 drafting (RTX 5090, 2026-12-05).
   static constexpr std::array<double, kMaxWidth> kBlockStepShape{
-      0.625, 0.666, 0.716, 0.763, 0.865, 0.911, 0.950, 1.0};
+      0.645, 0.711, 0.756, 0.801, 0.872, 0.913, 0.957, 1.0};
   static constexpr double kBlockStepSeconds = 0.0047;  // D8 before any measurement
   static constexpr double kBlockMaxWeight = 24.0;
   static constexpr double kPooledAlpha = 0.05;         // pooled per-token acceptance
   static constexpr double kPooledStart = 0.8;
   static constexpr double kUnobservedDrift = 0.10;     // per round, toward the pooled acceptance
-  static constexpr double kBlockFullMargin = 0.04;     // gain a narrower width must promise
+  static constexpr double kBlockFullMargin = 0.015;    // gain a narrower width must promise
   static constexpr double kStartWeight = 10.0;   // observations a starting value counts as
   static constexpr double kMaxWeight = 50.0, kMinWeight = 5.0;
   static constexpr double kWeightDecay = 0.99;   // per round that does not offer the position
@@ -153,7 +153,7 @@ class SpeculationController {
   // (exp(log_probability())), or ≤ 0 / NaN to use the window EMA of `lookup_window` (8, 4, 2;
   // 0 = unknown). Pinned modes only consider their own source (None → always plain decode).
   SpecDecision decide(int mtp_drafts_available, int lookup_drafts_available, float lookup_token_prob,
-                      int lookup_window = 0);
+                      int lookup_window = 0, const float* mtp_conf = nullptr);
 
   // Measured wall time of one verify/decode step of width T (1..9) and the time its CPU expert
   // tier worked (summed over the layers).
@@ -187,7 +187,7 @@ class SpeculationController {
   static int window_index(int window);
   double lookup_prob(float token_prob, int window) const;
   // Expected committed tokens of `k` drafts from `source` (lookup at per-token probability p).
-  double expected_tokens(SpecSource source, int k, double p) const;
+  double expected_tokens(SpecSource source, int k, double p, const float* mtp_conf = nullptr) const;
   // MTP positions past `offered` were not offered this round: their weights decay.
   void age_mtp(int offered);
 
@@ -205,6 +205,7 @@ class SpeculationController {
   bool measured_any_ = false;
   std::array<uint64_t, kMaxWidth> measured_{};
   std::array<double, kMaxModelDrafts> mtp_accept_ = kMtpAcceptance;
+  std::array<double, kMaxModelDrafts> mtp_conf_ema_{0.60, 0.55, 0.52, 0.50, 0.48, 0.46, 0.44};
   std::array<double, kMaxModelDrafts> mtp_weight_{kStartWeight, kStartWeight, kStartWeight,
                                                   kStartWeight, kStartWeight, kStartWeight,
                                                   kStartWeight};

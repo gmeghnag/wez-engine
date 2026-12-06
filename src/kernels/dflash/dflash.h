@@ -152,6 +152,6 @@ void dflash_select_candidates(const float* topk_vals, const std::int32_t* topk_i
                               const std::int32_t* frontier_dev, const std::uint32_t* seq_dev,
                               const SamplingConfig* config, std::int32_t slots,
                               std::int32_t* drafts_out, DraftDistribution* dists_out,
-                              cudaStream_t stream);
+                              cudaStream_t stream, float* conf_out = nullptr);
 
 }  // namespace qwengine::kernels

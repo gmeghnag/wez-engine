@@ -81,10 +81,22 @@ double SpeculationController::step_latency(int T) const {
   return base_ * (1.0 + token_share_ * t) + cpu_delay_ * cpu_token_ * t;
 }
 
-double SpeculationController::expected_tokens(SpecSource source, int k, double p) const {
+double SpeculationController::expected_tokens(SpecSource source, int k, double p,
+                                              const float* mtp_conf) const {
+  static const double kConfGamma = [] {
+    const char* v = std::getenv("WEZGINE_CONF_GAMMA");
+    return (v && *v) ? std::atof(v) : 1.25;
+  }();
   double tokens = 1.0, run = 1.0;
   if (source == SpecSource::Mtp) {
-    for (int i = 0; i < std::clamp(k, 0, max_mtp_); ++i) tokens += (run *= mtp_accept_[size_t(i)]);
+    for (int i = 0; i < std::clamp(k, 0, max_mtp_); ++i) {
+      double pi = mtp_accept_[size_t(i)];
+      if (block_drafts_ && mtp_conf != nullptr && kConfGamma > 0.0 && mtp_conf[i] > 0.0f) {
+        const double ratio = std::clamp(double(mtp_conf[i]) / std::max(0.05, mtp_conf_ema_[size_t(i)]), 0.15, 2.5);
+        pi = std::clamp(pi * std::pow(ratio, kConfGamma), 0.02, 0.99);
+      }
+      tokens += (run *= pi);
+    }
   } else if (source == SpecSource::Lookup) {
     for (int i = 0; i < std::clamp(k, 0, kMaxLookupDrafts); ++i) tokens += (run *= p);
   }
@@ -99,15 +111,21 @@ double SpeculationController::expected_value(SpecSource source, int k, double lo
 }
 
 SpecDecision SpeculationController::decide(int mtp_drafts_available, int lookup_drafts_available,
-                                           float lookup_token_prob, int lookup_window) {
+                                           float lookup_token_prob, int lookup_window,
+                                           const float* mtp_conf) {
   const bool use_mtp = mode_ == SpeculationMode::Auto || mode_ == SpeculationMode::Mtp ||
                        mode_ == SpeculationMode::DFlash;
   const bool use_lookup = mode_ == SpeculationMode::Auto || mode_ == SpeculationMode::Lookup;
   const int kmtp = use_mtp ? std::clamp(mtp_drafts_available, 0, max_mtp_) : 0;
   const int klook = use_lookup ? std::clamp(lookup_drafts_available, 0, max_lookup_) : 0;
   const double p = lookup_prob(lookup_token_prob, lookup_window);
+  if (block_drafts_ && mtp_conf != nullptr) {
+    for (int i = 0; i < std::clamp(mtp_drafts_available, 0, max_mtp_); ++i) {
+      if (mtp_conf[i] > 0.0f) mtp_conf_ema_[size_t(i)] += 0.08 * (double(mtp_conf[i]) - mtp_conf_ema_[size_t(i)]);
+    }
+  }
   const auto value = [&](SpecSource source, int k) {
-    return expected_tokens(source, k, p) / step_latency(1 + k);
+    return expected_tokens(source, k, p, mtp_conf) / step_latency(1 + k);
   };
 
   if (forced_k_ >= 0) {
