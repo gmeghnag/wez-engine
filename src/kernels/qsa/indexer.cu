@@ -178,7 +178,8 @@ constexpr int kScoreTokens     = 16;
 constexpr int kScoreTileBlocks = 64;
 constexpr int kScoreStride     = qsa::kIdxDim + 8;  // halves; 272-byte rows avoid ldmatrix conflicts
 constexpr int kQueryChunk      = 256;
-constexpr float kScoreDivisor  = 11.313708498984761f;  // float(sqrt(128))
+constexpr float kScoreDivisor     = 11.313708498984761f;  // float(sqrt(128))
+constexpr float kInvScoreDivisor  = 1.0f / kScoreDivisor;
 
 // Scores workspace row stride: padded to 4 floats so the select kernel can load float4.
 constexpr int score_ld(int max_blocks) { return (max_blocks + 3) & ~3; }
@@ -290,13 +291,23 @@ __global__ __launch_bounds__(kScoreWarps * 32) void indexer_score_kernel(
                             const bool two = block + 1 < nb_max;
                             if (t0 < tokens) {
                                 float* dst = scores + static_cast<std::int64_t>(t0) * ld + block;
-                                dst[0] = __fdiv_rn(v[0], kScoreDivisor);
-                                if (two) dst[1] = __fdiv_rn(v[1], kScoreDivisor);
+                                if (two && ((ld & 1) == 0)) {
+                                    *reinterpret_cast<float2*>(dst) =
+                                        make_float2(v[0] * kInvScoreDivisor, v[1] * kInvScoreDivisor);
+                                } else {
+                                    dst[0] = v[0] * kInvScoreDivisor;
+                                    if (two) dst[1] = v[1] * kInvScoreDivisor;
+                                }
                             }
                             if (t1 < tokens) {
                                 float* dst = scores + static_cast<std::int64_t>(t1) * ld + block;
-                                dst[0] = __fdiv_rn(v[2], kScoreDivisor);
-                                if (two) dst[1] = __fdiv_rn(v[3], kScoreDivisor);
+                                if (two && ((ld & 1) == 0)) {
+                                    *reinterpret_cast<float2*>(dst) =
+                                        make_float2(v[2] * kInvScoreDivisor, v[3] * kInvScoreDivisor);
+                                } else {
+                                    dst[0] = v[2] * kInvScoreDivisor;
+                                    if (two) dst[1] = v[3] * kInvScoreDivisor;
+                                }
                             }
                         }
                     }
