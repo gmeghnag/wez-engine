@@ -137,7 +137,8 @@ public:
 
 private:
     void prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
-                       const PrefillHooks* hooks);
+                       const PrefillHooks* hooks, bool need_dflash_ctx,
+                       bool& ple_prefetched, const int32_t* next_tokens, int32_t next_T);
     void kv_prefix_copy(int32_t tokens, int32_t stored_tokens, std::span<void* const> chunks,
                         std::size_t chunk_bytes, bool to_host) const;
 
@@ -146,6 +147,7 @@ private:
     cudaStream_t stream_     = nullptr;
     cudaStream_t bg_stream_  = nullptr;  // lowest priority; verify GDN/PLE folds
     cudaStream_t aux_stream_ = nullptr;  // short parallel branches inside a layer
+    cudaEvent_t ple_done_evt_ = nullptr; // signals PLE/input_staging consumed after kPleLayer
     ModelWeights weights_;
     DFlashWeights dflash_weights_;
     std::unique_ptr<io::PleStore> ple_store_;

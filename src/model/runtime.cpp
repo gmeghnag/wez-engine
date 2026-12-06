@@ -159,6 +159,7 @@ ModelRuntime::ModelRuntime(const RuntimeOptions& options) : options_(options) {
     ctx.bg_stream        = bg_stream_;
     ctx.aux_stream       = aux_stream_;
     ctx.dflash           = has_dflash ? &dflash_weights_ : nullptr;
+    CUDA_CHECK(cudaEventCreateWithFlags(&ple_done_evt_, cudaEventDisableTiming));
     forward_             = std::make_unique<Forward>(ctx);
 
     reset_sequence();
@@ -179,6 +180,7 @@ ModelRuntime::~ModelRuntime() {
             cudaStreamSynchronize(aux_stream_);
             cudaStreamDestroy(aux_stream_);
         }
+        if (ple_done_evt_) cudaEventDestroy(ple_done_evt_);
         cudaStreamDestroy(stream_);
     }
 }
@@ -266,29 +268,46 @@ void ModelRuntime::prefill(std::span<const int32_t> tokens, const PrefillHooks* 
         throw std::length_error("prompt exceeds the context capacity");
     }
     note_dflash_tokens(tokens);
-    std::size_t done = 0;
+    std::size_t done    = 0;
+    bool ple_prefetched = false;
     while (done < tokens.size()) {
         int32_t T =
             int32_t(std::min<std::size_t>(std::size_t(options_.prefill_chunk), tokens.size() - done));
         // Snapshot hooks see exact 4096-token boundaries even with nondivisor chunk sizes.
         if (hooks && hooks->after_chunk) T = std::min(T, 4096 - position_ % 4096);
-        const bool last     = done + std::size_t(T) == tokens.size();
-        const bool has_next = !last || next_token.has_value();
-        const int32_t next  = last ? next_token.value_or(0) : tokens[done + std::size_t(T)];
-        prefill_chunk(tokens.data() + done, T, has_next, next, hooks);
-        done += std::size_t(T);
+        const std::size_t next_done = done + std::size_t(T);
+        const std::size_t remaining = tokens.size() - next_done;
+        const bool last             = remaining == 0;
+        const bool has_next         = !last || next_token.has_value();
+        const int32_t next          = last ? next_token.value_or(0) : tokens[next_done];
+        int32_t next_T              = 0;
+        if (remaining > 0) {
+            next_T = int32_t(std::min<std::size_t>(std::size_t(options_.prefill_chunk), remaining));
+            if (hooks && hooks->after_chunk) {
+                next_T = std::min(next_T, 4096 - (position_ + T) % 4096);
+            }
+        }
+        const bool need_dflash_ctx =
+            dflash_weights_.loaded() &&
+            (remaining < std::size_t(dflash_weights_.config().sliding_window));
+        prefill_chunk(tokens.data() + done, T, has_next, next, hooks, need_dflash_ctx,
+                      ple_prefetched, remaining > 0 ? (tokens.data() + next_done) : nullptr, next_T);
+        done = next_done;
     }
     PrefillProfiler::get().report();
 }
 
 void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next, int32_t next,
-                                 const PrefillHooks* hooks) {
+                                 const PrefillHooks* hooks, bool need_dflash_ctx,
+                                 bool& ple_prefetched, const int32_t* next_tokens, int32_t next_T) {
     Workspace& w     = ws();
     const int32_t p0 = position_;
     ++state_version_;
 
     auto* stage = static_cast<int32_t*>(input_staging_->data());
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
+    if (!ple_prefetched) {
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
     auto& prof = PrefillProfiler::get();
     if (prof.on()) {
         prof.mark(stream_, "chunk_total");
@@ -303,12 +322,18 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
     CUDA_CHECK(cudaMemcpyAsync(w.positions, pos, sizeof(int32_t) * std::size_t(T),
                                cudaMemcpyHostToDevice, stream_));
 
-    // Gather FP8 PLE rows from host RAM/mmap into host-mapped pinned staging before layer 1.
-    const auto tg0 = std::chrono::steady_clock::now();
-    ple_store_->gather_tokens(tokens, T, history_, ple_staging_host());
-    const auto tg1 = std::chrono::steady_clock::now();
+    // Gather FP8 PLE rows from host RAM/mmap into host-mapped pinned staging before layer 1
+    // (skipped if already overlapped during the previous chunk's layers 2..39).
+    if (!ple_prefetched) {
+        const auto tg0 = std::chrono::steady_clock::now();
+        ple_store_->gather_tokens(tokens, T, history_, ple_staging_host());
+        const auto tg1 = std::chrono::steady_clock::now();
+        if (prof.on()) {
+            prof.add_us("ple_gather_host", PrefillProfiler::us_between<std::chrono::steady_clock>(tg0, tg1));
+        }
+    }
+    ple_prefetched = false;
     if (prof.on()) {
-        prof.add_us("ple_gather_host", PrefillProfiler::us_between<std::chrono::steady_clock>(tg0, tg1));
         prof.mark_end(stream_, "h2d_ple");
         prof.mark(stream_, "embed");
     }
@@ -326,9 +351,14 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
         CUDA_CHECK(cudaStreamSynchronize(stream_));
         hooks->after_layer(-1, p0, T);
     }
+    const bool can_overlap_next =
+        next_tokens != nullptr && next_T > 0 && !(hooks && hooks->after_layer) && !(hooks && hooks->on_logits);
     if (prof.on()) prof.mark(stream_, "layers");
     for (int32_t l = 0; l < dims::kLayers; ++l) {
         forward_->layer(l, io, stream_);
+        if (can_overlap_next && l == dims::kPleLayer) {
+            CUDA_CHECK(cudaEventRecord(ple_done_evt_, stream_));
+        }
         if (hooks && hooks->after_layer) {
             CUDA_CHECK(cudaStreamSynchronize(stream_));
             hooks->after_layer(l, p0, T);
@@ -355,19 +385,35 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
             forward_->mtp_layer_prefill(w.X, mio, stream_);
         }
     }
-    if (dflash_weights_.loaded()) {
+    if (need_dflash_ctx) {
         forward_->dflash_context_materialize(T, nullptr, nullptr, p0, stream_);
     }
     if (prof.on()) prof.mark_end(stream_, "mtp_dflash");
-    CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    const int32_t eos =
+        config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
+    history_ = history_.advanced(tokens, T, eos);
+
+    // Overlap next chunk's CPU PLE gather while GPU executes layers (kPleLayer+1..kLayers-1).
+    if (can_overlap_next) {
+        CUDA_CHECK(cudaEventSynchronize(ple_done_evt_));
+        const auto tg0 = std::chrono::steady_clock::now();
+        ple_store_->gather_tokens(next_tokens, next_T, history_, ple_staging_host());
+        const auto tg1 = std::chrono::steady_clock::now();
+        if (prof.on()) {
+            prof.add_us("ple_gather_host", PrefillProfiler::us_between<std::chrono::steady_clock>(tg0, tg1));
+        }
+        ple_prefetched = true;
+    }
+
+    const bool need_sync = !can_overlap_next || (hooks && hooks->after_chunk) || prof.on();
+    if (need_sync) {
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
     if (prof.on()) {
         prof.mark_end(stream_, "chunk_total");
         prof.flush();
     }
-
-    const int32_t eos =
-        config_.eos_token_ids.empty() ? dims::kEosToken : config_.eos_token_ids.front();
-    history_   = history_.advanced(tokens, T, eos);
     position_ += T;
     last_rows_ = T;
     if (hooks && hooks->after_chunk) {
