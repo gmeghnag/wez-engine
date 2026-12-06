@@ -28,7 +28,7 @@ Built on top of the Apache-2.0 `qwengine` / `pickle-engine` SM120a NVFP4 + DFlas
    - Raises mid-prefill snapshot interval `4096 → 16384` (eliminating 3 × 17 ms synchronous mid-prefill D2H snapshots while preserving prompt-end & generation-end snapshots).
    - Boosts cold 16k prefill by **+30.3%** (`18,990 → 24,735 tok/s`, 0.845s → 0.649s) and `LongCode` by **+21.3%** (`909.8 → 1,103.9 tok/s`).
 
-## Same-Hardware Benchmark (`jarvis-linux`, RTX 5090 @ 575W, Stock 13801 MHz)
+## Same-Hardware Benchmark (1x RTX 5090 @ 575W, Stock 13801 MHz)
 
 Exact `bench/josef_bench.py` prompts (Qwen4-35B-A3B NVFP4 + DFlash2, `temperature=0`, `enable_thinking=False`, median of 3 runs):
 
@@ -36,7 +36,8 @@ Exact `bench/josef_bench.py` prompts (Qwen4-35B-A3B NVFP4 + DFlash2, `temperatur
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | `PickleEngine` (`8279d33`, same box) | 13,801 MHz (stock) | 20/20 | 5/5 | 1,135.9 | 925.1 | 909.8 | 587.5 | 547.3 | 18,990 (0.845s) |
 | `PickleEngine` (Josef desktop, OC) | 15,001 MHz (+1200) | 20/20 | 5/5 | 1,245 | 1,028 | — | 590 | 534 | 19,323 |
-| **`wezgine` (`4a43aaa`, same box)** | **13,801 MHz (stock)** | **20/20** | **5/5** | **1,256.1 (+10.6%)** | **1,083.6 (+17.1%)** | **1,103.9 (+21.3%)** | **630.2 (+7.3%)** | **569.1 (+4.0%)** | **24,735 (+30.3%, 0.649s)** |
+| `wezgine` (`4a43aaa`, same box) | 13,801 MHz (stock) | 20/20 | 5/5 | 1,256.1 | 1,083.6 | 1,103.9 | 630.2 | 569.1 | 24,735 (0.649s) |
+| **`wez-engine` (`5f6b3d7`, same box)** | **13,801 MHz (stock)** | **20/20** | **5/5** | **1,266.9 (+11.5%)** | **1,091.3 (+18.0%)** | **1,070.0 (+17.6%)** | **632.2 (+7.6%)** | **570.1 (+4.2%)** | **26,810 pp16384 / 26,466 SSE (+41.2%, 0.606s)** |
 
 ### Sampled Mode (`temperature=0.6, top_p=0.95, top_k=20`, 3-run median)
 
@@ -46,3 +47,11 @@ Exact `bench/josef_bench.py` prompts (Qwen4-35B-A3B NVFP4 + DFlash2, `temperatur
 | Think (`T=0.6`, reasoning ON) | 915.6 tok/s | **1,057.0 tok/s** | **+15.4%** |
 | Code (`T=0.6`) | 759.6 tok/s | **796.3 tok/s** | **+4.8%** |
 | Chat (`T=0.6`) | 528.4 tok/s | **543.5 tok/s** | **+2.9%** |
+
+## Latest Optimizations (`exp-wz17` – `exp-wz24`, `5f6b3d7`)
+
+- **`exp-wz17` (`94f1276`):** Dropped redundant FP16 `hi+lo` split in `qsa_attention_kernel` during `fast_prefill` (`T >= 2048`, FP8 K/V) → `+6.1%` 16k prefill (`24,613 -> 26,104 tok/s`).
+- **`exp-wz18` (`3f4044d`):** Token-indexed `a4x` FP4 quantization in `moe_prefill.cu` (quantize `x` once per token instead of `8x`, L2-resident, `-66 MB` workspace VRAM) → `26,331 tok/s` `pp16384`.
+- **`exp-wz19` (`6b3077f`):** Overlapped CPU PLE gather during layers `2..39` via `ple_done_evt_` + skipped overwritten non-tail DFlash2 context materializations + removed inter-chunk sync bubbles → `26,700 tok/s` `pp16384` (beats Basalt v0.7.0 `26,639 tok/s`).
+- **`exp-wz22` (`fc17347`) + `exp-wz24` (`5f6b3d7`):** Full Blackwell PDL (`pdl_launch`/`pdl_trigger`/`pdl_wait`/`pdl_coherent`) chain across all `dflash.cu` kernels (`dflash_draft_block` + `dflash_capture_tap` + `dflash_rmsnorm_bf16` + `dflash_context_kv_write`) → `+13.9 / +9.8 tok/s` on `coding-chat` (`1,296.6 / 903.8` greedy, `991.5 / 765.4` sampled), `SVG 1,266.9`, `CodeGen 1,091.3`, `Chat 632.2`, `Prose 570.1`.
+- **`exp-wz23` (`d8a7078`):** Reciprocal FMUL + vectorized `float2` stores in `qsa/indexer.cu` → **`26,810.4 ± 6.2 tok/s` `pp16384`** (`+110 tok/s`, `+41.2%` vs original `PickleEngine`).
