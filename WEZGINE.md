@@ -55,3 +55,27 @@ Exact `bench/josef_bench.py` prompts (Qwen4-35B-A3B NVFP4 + DFlash2, `temperatur
 - **`exp-wz19` (`6b3077f`):** Overlapped CPU PLE gather during layers `2..39` via `ple_done_evt_` + skipped overwritten non-tail DFlash2 context materializations + removed inter-chunk sync bubbles → `26,700 tok/s` `pp16384` (beats Basalt v0.7.0 `26,639 tok/s`).
 - **`exp-wz22` (`fc17347`) + `exp-wz24` (`5f6b3d7`):** Full Blackwell PDL (`pdl_launch`/`pdl_trigger`/`pdl_wait`/`pdl_coherent`) chain across all `dflash.cu` kernels (`dflash_draft_block` + `dflash_capture_tap` + `dflash_rmsnorm_bf16` + `dflash_context_kv_write`) → `+13.9 / +9.8 tok/s` on `coding-chat` (`1,296.6 / 903.8` greedy, `991.5 / 765.4` sampled), `SVG 1,266.9`, `CodeGen 1,091.3`, `Chat 632.2`, `Prose 570.1`.
 - **`exp-wz23` (`d8a7078`):** Reciprocal FMUL + vectorized `float2` stores in `qsa/indexer.cu` → **`26,810.4 ± 6.2 tok/s` `pp16384`** (`+110 tok/s`, `+41.2%` vs original `PickleEngine`).
+
+## NVIDIA AIPerf `0.14.0` Streaming Benchmark (1x RTX 5090, Stock 13,801 MHz)
+
+Measured against live `qwengine-serve` (`/v1/chat/completions`, SSE streaming, 5 mixed real coding prompts, `max_tokens=512`, `temperature=0`, `enable_thinking=False`, 3 warmup requests):
+
+| Metric | `c=1` (15 reqs) | `c=4` (24 reqs) |
+|---|---:|---:|
+| **TTFT** *(p50 / p95 / p99)* | **20.3 / 20.7 / 20.8 ms** | 1,672 / 1,858 / 1,859 ms *(single-slot queue)* |
+| **Inter-Token Latency (ITL)** *(p50 / avg / p95)* | **1.02 / 1.06 / 1.36 ms** | **1.02 / 1.07 / 1.37 ms** |
+| **Output Throughput / User** *(p50 / avg / p99)* | **982.0 / 963.4 / 1,174.9 tok/s** | **981.2 / 954.0 / 1,174.5 tok/s** |
+| **Aggregate Output Throughput** | **906.4 tok/s** (1.77 req/s) | **898.6 tok/s** (1.76 req/s) |
+| **End-to-End Request Latency (512 tok)** *(p50 / p99)* | **0.54s / 0.72s** | 2.27s / 2.37s |
+
+## 5-Harness Official SWE-bench Verified 30 (Same `wez-engine` Server, 131k ctx)
+
+Evaluated with official `swebench.harness.run_evaluation` (`SWE-bench/SWE-bench_Verified`) Docker containers on 1x RTX 5090:
+
+| Rank | Harness | Resolved | Precision on Patches |
+|---:|---|---:|---:|
+| 1 | **`dsh` (`0.2.2-rc.5`)** | **28 / 30 (93.3%)** | 28/28 (100%) |
+| 2 | **`OpenCode 2` (`v2.4.5`)** | **27 / 30 (90.0%)** | 27/30 (90%) |
+| 3 | **`Pi` (`1.7.0`)** | **26 / 30 (86.7%)** | 26/29 (90%) |
+| 4 | **`OpenHands` (`1.66.0`)** | **23 / 30 (76.7%)** | 23/26 (88.5%) |
+| 5 | **`Claude Code` (`2.1.319`, bridge)** | **13 / 30 (43.3%)** | 13/13 (100%) |
