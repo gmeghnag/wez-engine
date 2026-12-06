@@ -79,3 +79,18 @@ Evaluated with official `swebench.harness.run_evaluation` (`SWE-bench/SWE-bench_
 | 3 | **`Pi` (`1.7.0`)** | **26 / 30 (86.7%)** | 26/29 (90%) |
 | 4 | **`OpenHands` (`1.66.0`)** | **23 / 30 (76.7%)** | 23/26 (88.5%) |
 | 5 | **`Claude Code` (`2.1.319`, bridge)** | **13 / 30 (43.3%)** | 13/13 (100%) |
+
+## Realistic Multi-Turn Growing-Context Coding Session (`T=0.6`, 131k ctx)
+
+Back-and-forth user <-> coding-agent turns filling context from `3.1k` to `124.5k` tokens (`bench_long_session.py`, `temperature=0.6`, `top_p=0.95`, `top_k=20`, streaming SSE):
+
+| Context Depth | Cached Turn TTFT | Sampled Decode | Turn-1 Needle Recall |
+|---:|---:|---:|---:|
+| `3,145` tok | 22.5 ms | 811.7 tok/s | — |
+| `22,741` tok | 25.2 ms | 1,393.8 tok/s | — |
+| `36,797` tok | 24.7 ms | 1,435.0 tok/s | — |
+| `78,364` tok | 28.9 ms | 1,372.4 tok/s | — |
+| `111,195` tok | 31.2 ms | 1,344.8 tok/s | — |
+| **`124,524` tok** | **34.2 ms** | **1,337.4 tok/s** | **Pass (Exact)** |
+
+*(Long-context VRAM on 1x RTX 5090 32 GB: `--ctx 131072 --kv k8v8` uses ~22.6 GiB; `--ctx 262144 --kv k8v4` fits cleanly in 23.31 GiB.)*
