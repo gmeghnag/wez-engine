@@ -80,6 +80,9 @@ __device__ __forceinline__ float block_sum_256(float v, float* warp_smem) {
 __global__ void dflash_capture_tap_kernel(const __nv_bfloat16* __restrict__ mix,
                                           std::int32_t row_offset, std::int32_t slot,
                                           __nv_bfloat16* __restrict__ feat_out) {
+    pdl_trigger();
+    pdl_wait();
+    mix = pdl_coherent(mix);
     const int out_t = static_cast<int>(blockIdx.x);
     const int in_t  = row_offset + out_t;
     const int tid   = static_cast<int>(threadIdx.x);  // 0..255, 8 BF16/thread = 2048
@@ -97,6 +100,9 @@ __global__ void dflash_capture_tap_kernel(const __nv_bfloat16* __restrict__ mix,
 __global__ void dflash_rmsnorm_bf16_kernel(const __nv_bfloat16* __restrict__ x,
                                            const __nv_bfloat16* __restrict__ w, float eps,
                                            __nv_bfloat16* __restrict__ out) {
+    pdl_trigger();
+    pdl_wait();
+    x = pdl_coherent(x);
     const int t   = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);  // 0..255 -> 8 BF16 per thread
     __shared__ float smem[8];
@@ -135,6 +141,11 @@ __global__ void dflash_context_kv_write_kernel(const __nv_bfloat16* __restrict__
                                                std::int32_t pos0_host, std::int32_t ring_mask,
                                                float eps, __nv_bfloat16* __restrict__ k_ring,
                                                __nv_bfloat16* __restrict__ v_ring) {
+    pdl_trigger();
+    pdl_wait();
+    kv_raw          = pdl_coherent(kv_raw);
+    pos0_dev        = pdl_coherent(pos0_dev);
+    valid_count_dev = pdl_coherent(valid_count_dev);
     const int t = static_cast<int>(blockIdx.x);
     if (valid_count_dev && t >= *valid_count_dev) return;
 
@@ -1039,16 +1050,15 @@ void dflash_capture_tap(const __nv_bfloat16* mix, std::int32_t T, std::int32_t r
                         std::int32_t slot, __nv_bfloat16* feat_out, cudaStream_t stream) {
     const std::int32_t count = T - row_offset;
     if (count <= 0) return;
-    dflash_capture_tap_kernel<<<dim3(unsigned(count)), 256, 0, stream>>>(mix, row_offset, slot,
-                                                                         feat_out);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(pdl_launch(dflash_capture_tap_kernel, dim3(unsigned(count)), dim3(256), 0, stream,
+                          mix, row_offset, slot, feat_out));
 }
 
 void dflash_rmsnorm_bf16(const __nv_bfloat16* x, const __nv_bfloat16* w, std::int32_t T, float eps,
                          __nv_bfloat16* out, cudaStream_t stream) {
     if (T <= 0) return;
-    dflash_rmsnorm_bf16_kernel<<<dim3(unsigned(T)), 256, 0, stream>>>(x, w, eps, out);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(pdl_launch(dflash_rmsnorm_bf16_kernel, dim3(unsigned(T)), dim3(256), 0, stream,
+                          x, w, eps, out));
 }
 
 void dflash_context_kv_write(const __nv_bfloat16* kv_raw, const __nv_bfloat16* k_norm_w,
@@ -1060,9 +1070,9 @@ void dflash_context_kv_write(const __nv_bfloat16* kv_raw, const __nv_bfloat16* k
     if ((ring_cap & (ring_cap - 1)) != 0) {
         throw std::invalid_argument("dflash_context_kv_write: ring_cap must be power of 2");
     }
-    dflash_context_kv_write_kernel<<<dim3(unsigned(T), 2 * kDflashKvHeads), 64, 0, stream>>>(
-        kv_raw, k_norm_w, pos0_dev, valid_count_dev, pos0_host, ring_cap - 1, eps, k_ring, v_ring);
-    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(pdl_launch(dflash_context_kv_write_kernel, dim3(unsigned(T), 2 * kDflashKvHeads),
+                          dim3(64), 0, stream, kv_raw, k_norm_w, pos0_dev, valid_count_dev,
+                          pos0_host, ring_cap - 1, eps, k_ring, v_ring));
 }
 
 void dflash_embed_block(const __nv_bfloat16* embed_table, const std::int32_t* anchor_dev,
