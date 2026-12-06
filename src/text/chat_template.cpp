@@ -78,12 +78,13 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
     if (context.contains("reasoning_effort")) {
         auto& effort = context["reasoning_effort"];
         if (!effort.is_string() ||
-            (effort != "none" && effort != "off" && effort != "low" && effort != "high" &&
-             effort != "xhigh")) {
+            (effort != "none" && effort != "off" && effort != "low" && effort != "medium" &&
+             effort != "high" && effort != "xhigh")) {
             throw std::invalid_argument("unsupported reasoning_effort; supported values are "
-                                        "xhigh, high (default), low, and off (or none)");
+                                        "xhigh, high (default), medium, low, and off (or none)");
         }
         if (effort == "none") effort = "off";
+        if (effort == "medium") effort = "high";
         const bool thinking = effort != "off";
         if (context.contains("enable_thinking") && context["enable_thinking"] != thinking) {
             throw std::invalid_argument("reasoning_effort conflicts with enable_thinking");
