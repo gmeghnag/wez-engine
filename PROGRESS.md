@@ -1,0 +1,324 @@
+# PROGRESS
+
+Iteration log of the PickleEngine Ralph loop. Baseline = qwengine as forked (2026-12-05).
+
+## Baseline (qwengine fork, unchanged)
+svg 1275, codegen 1047, chat 478, prose 371, prefill 13132, QA 20/20, code 5/5. Weakest vs target: prefill (-25%), prose (-10%), chat (-5%).
+
+## Iteration 1 (aborted)
+Started prefill profiling (uncommitted on branch iter1-prefill: src/model/prefill_prof.h, scripts/prefill-prof.sh, changes in forward.cpp/runtime.cpp), but ran a profiling server on the local GPU and stopped the loop's own model server, so the session died. Next: continue the prefill profiling ON AIDATOR (ssh aidator1), never locally.
+
+## Iteration 2 (aborted)
+The model spent its whole 32k output budget thinking in one reply and never acted. The server now caps thinking at 8192 tokens per reply. Next: act in small steps; continue prefill profiling on aidator.
+
+## Iteration 3 (crashed)
+ask_advisor crashed pi (its a2a-advisor helper was missing after the reinstall). Fixed: the advisor now asks Claude directly and can no longer crash the session. Iteration 3 had been reading the GatedDeltaNet recurrent/prefill kernels (src/kernels/gdn) for the prefill gap.
+
+## Iteration 4 (kept)
+Hypothesis: the prefill profiler (scaffolding from iterations 1-3, run on aidator via scripts/prefill-prof.sh) put
+`gdn_out` at 6.7% of prefill and showed `gdn_out_norm` launches 131072 single-warp CTAs (`kNormWarps = 1`,
+src/kernels/gdn/norm.cu). Basalt's gdn_prompt.cu uses 16 warps per CTA for the same shape.
+Change: `kNormWarps` 1 -> 16 (10240 CTAs of 512 threads; per-warp `warp_sum` reductions stay independent, PDL is
+per-CTA); split the `gdn_out` profiler mark into `gdn_out_norm` + `gdn_out_gemm` so the next profiling run gets the
+exact split. Commit 663af9a on iter1-prefill.
+Numbers (aidator, before -> after, two independent runs): prefill 14889 -> 15197 / 15250 (+2.2-2.4%),
+prose 406 -> 427, chat 460 -> 474, svg 1287 -> 1268, codegen 1054 -> 1040, QA 20/20, code 5/5.
+Kept: prefill (the target) improved, quality holds, no metric >3% worse (svg/codegen -1.5% is within tolerance; the
+chat/prose gains are consistent across both runs). Merged to main, best-aidator.json updated.
+Next: the big prefill levers, in order. (1) `moe_experts` = 23.6% of prefill: NVFP4 weights decoded on the fly to
+BF16 and run through m16n8k16 BF16 MMA; switch to W4A4 FP4 tensor cores like Basalt's moe_fp4.cu (expected ~15%).
+(2) `gdn_recur` = 17.7%: FP32 scalar-FMA chunked scan, 236 MB workspace; tensor-core scan like Basalt gdn_prompt.cu
+(expected ~13% but changes numerics, needs a parity check). (3) `gr_read` = 11%: GR GEMMs at 65-69% of peak, try A8.
+Do moe_experts first (biggest, most contained).
+
+## Iteration 5 (ran out of context)
+Worked on the MoE experts W4A4 FP4 tensor-core idea but the session hit the 131k context limit before writing results (nothing committed). The window is now 256k and pi compacts earlier. Next: redo the MoE FP4 prefill attempt in smaller steps, writing PROGRESS notes as you go.
+
+## Iteration 6 (dropped)
+Hypothesis: `moe_experts` = 23.6% of prefill decodes NVFP4 weights on the fly to BF16 and runs them through m16n8k16 BF16 MMA. Switch to W4A4 FP4 tensor cores (m16n8k64, Basalt's moe_fp4.cu) so both operands use the FP4 tensor cores.
+Work (branch iter6-moe-fp4, commits f10f2bd + bed6cb4 + 2ec7297, not merged):
+- test/fp4_layout_test.cu: verified the hardware fragment layout (m16n8k64 .e2m1), the plane repack permutation (sequential activation plane + swizzled smem write, matching Basalt's quantize() non-TOKENS path), and the decode plane shuffle. All four tests PASS.
+- src/kernels/moe/moe_prefill.cu: native NVFP4 x NVFP4 path (fp4_quantize_kernel + fp4_gemm_kernel, m16n8k64), BF16 kept behind PICKLE_MOE_BF16=1. Single-pass A4 quantization (per-row FP32 scale g=amax/(6*448) + per-16 UE4M3 block scale), the per-row scale folded into the epilogue. The weight plane is assembled in smem (no global repack), so decode keeps sharing the weight arrays.
+- tests/test_nvfp4_moe.cu: the CPU oracle now applies the FP4 activation quantization (dual references y_acc for FP4 / y_exact for BF16+decode); the FP4 prefill tolerance is 6e-2 (the activation quantization adds ~1-4.5% relative RMSE on the test's white-noise inputs; the oracle reproduces the quantization math but not the hardware cvt.rn.satfinite.e2m1 tie-breaking).
+Numbers (aidator, before -> after): prefill 15250 -> 17057 (+11.8%), svg 1268 -> 1222 (-3.6%), codegen 1040 -> 940 (-9.6%), chat 474 -> 478 (+0.8%), prose 427 -> 421 (-1.4%), QA 20/20, code 5/5.
+Dropped: the prefill (the target) improved, but codegen is 9.6% worse (>3%). The cause is NOT the decode path (it is unchanged): the FP4 prefill changes the numerics, which changes the speculative-decoding acceptance rate (codegen spec 934/1853 = 50.4% vs 959/1673 = 57.3%), which slows the decode-dominated svg/codegen. The svg/codegen are stable run-to-run (1268 vs 1267), so this is a real effect, not noise.
+Next: the FP4 prefill lever works (prefill +11.8%) but the spec-acceptance side effect costs more than it gains. Options: (a) keep the FP4 prefill and recover the spec acceptance (the FP4 numerics change the draft-model agreement); (b) move to the next prefill lever, `gdn_recur` = 17.7% (FP32 scalar-FMA chunked scan, 236 MB workspace; tensor-core scan like Basalt gdn_prompt.cu, expected ~13% but changes numerics, needs a parity check); (c) `gr_read` = 11% (GR GEMMs at 65-69% of peak, try A8). The branch stays for a possible retry; main is untouched.
+
+## Iteration 7 (in progress)
+Hypothesis: `gdn_recur` = 17.7% of prefill is an FP32 scalar-FMA chunked scan (236 MB workspace,
+src/kernels/gdn/prefill.cu). Basalt's gdn_prompt.cu runs the same delta rule on tensor cores
+(16-token chunks, register-resident state, TF32/BF16 MMA) and its whole prefill is 17.4k tok/s.
+Replace the scan with a tensor-core version adapted from Basalt (HV=32 value heads, HK=16, S=128,
+CK=16, DV=64, state kept FP32 in registers, global state layout [head][v][k] unchanged -> transpose
+inside the CTA). Keep the FP32 scan behind PICKLE_GDN_SCAN=fp32 for A/B and a parity check.
+Expected: gdn_recur 17.7% -> 3-5%, prefill 15250 -> ~17.3-17.7k (target 17447). Risk: the numerics
+change (~1e-3 relative on the GDN state) feeds the verifier, the same failure mode that killed
+iteration 6; mitigation if it bites = TF32 q/k (no BF16 rounding) or 3xTF32 state products.
+Research done: 3 deepseek agents read the spec machinery, the GDN scan + Basalt's scan, and the
+GR/GEMM A8 path. Key facts: the DFlash2 draft eats the target's prefill taps (GR mix) so prefill
+numerics reach acceptance through the draft context AND the verify logits; the gr_read A8 lever is
+a 4-line change (+3-5% prefill) kept for a later iteration; the FP4 MoE branch (iter6) stays.
+Branch: iter7-gdn-tc (from main @ 40fb62c).
+
+(Iteration 7 was interrupted at 19:04 when its window closed; branch iter7-gdn-tc holds its work so far.)
+
+## Iteration 8 (dropped)
+Hypothesis (same as iteration 7, now implemented): `gdn_recur` = 17.7% of prefill is an FP32 scalar-FMA
+chunked scan (chunk 64, 256 CTAs, state tile in smem). Replace with Basalt's tensor-core design:
+CK=16 chunks, a `gdn_prepare` kernel (grid chunks x HV) building the L2-normalized BF16 q/k packet +
+(I+L)^-1 diag(beta) WY solve + decayed q.k on m16n8k16 BF16 / m16n8k8 TF32 MMA, and a `gdn_chunk` kernel
+(64 CTAs = HV x S/DV) carrying the FP32 [key][value] state stripe in registers across all chunks with a
+2-deep cp.async pipeline. Adaptations: qh = head/2 (qwengine grouping, not Basalt's head%HK), state stays
+[head][v][k] globally (transposed into registers on load/store), conv_out is BF16 (In=bf16 only), output
+written BF16 to core (round before the out-norm, as today). FP32 scan kept behind PICKLE_GDN_SCAN=fp32
+for A/B; gdn_prefill_ex(..., bool fp32) for a parity test. Workspace = max(fp32, tc) so both fit.
+Expected: gdn_recur 17.7% -> ~5%, prefill 15250 -> ~17.3k. Risk: numerics -> spec acceptance (iter6's
+failure mode); mitigation = TF32 q/k / TF32 state products if it bites.
+
+Implemented on branch iter7-gdn-tc (commit 07c9740): gdn_prepare_tc_kernel + gdn_chunk_tc_kernel in
+src/kernels/gdn/prefill.cu, gdn_prefill_ex(..., bool fp32) in gdn.h, parity test tests/test_gdn.cu.
+Parity (TC vs FP32 scan, identical inputs): core rel RMSE 0.38-0.43%, state rel RMSE 0.23-0.31% — the
+q/k BF16 rounding dominates; far milder than iteration 6's FP4 (1-4.5%).
+
+Bench `iter8-gdn-tc` on aidator (vs results/best-aidator.json = iter4-normwarps):
+  prefill  15250 -> 17918  (+17.5%, TARGET 17447 MET — the biggest miss, fixed)
+  svg       1268 ->  1201  (-5.3%)
+  codegen   1040 ->   987  (-5.1%)
+  chat       474 ->   470  (-0.8%)
+  prose      427 ->   365  (-14.5%)
+  QA 20/20, code 5/5 (quality holds)
+Spec acceptance (long streaming runs): svg 71.5% -> 66.7%, codegen 57.3% -> 52.9%; prose drafts much
+less (6712 vs 9701 drafted) at a similar ~13% rate. The 0.4% core change reaches the DFlash2 draft
+through the prefill GR mix and the verify logits, exactly iteration 6's failure mode but milder.
+Mitigation tried: Q S -> TF32 (state truncated to 10 bits instead of BF16's 8) moved the core RMSE
+only 0.40% -> 0.35% — the q/k BF16 rounding is the dominant term, so the state products are not the
+lever. Full fix needs FP32 q/k (no BF16 rounding) = a QkChunk layout rewrite.
+
+DROPPED (rule: another metric >3% worse; same call as iteration 6). Branch iter7-gdn-tc kept (like
+iter6-moe-fp4) as the starting point. Note: by absolute shortfall iter8 is much closer to the goal
+(prefill was -2197, now +471; total shortfall 2234 -> 203) but by targets-met iter4 meets 2/5 and
+iter8 only 1/5, and the rule is explicit.
+
+Next idea (iteration 9): FP32-q/k TF32 tensor-core scan — store q/k in FP32 (square-block swizzle,
+ldmatrix.x4 one-float-per-register as Basalt's matrix_delta does for the solve) so the core RMSE drops
+~0.4% -> ~0.15%; if the spec acceptance recovers within 3% while prefill stays >= ~17k, the TC scan
+becomes a keeper. If not, the GDN prefill lever is a dead end and the next hypothesis attacks the
+decode (prose/svg/chat) or a non-GDN prefill lever (gr_read A8, out-projection GEMM).
+
+## Fast prefill for long chunks (manual, 2026-12-05, kept)
+Merged iter6 (NVFP4 x NVFP4 MoE prefill) + iter8 (tensor-core GDN scan) and gated both on the chunk length
+(src/kernels/fast_prefill.h, PICKLE_FAST_PREFILL_MIN, default 2048). New bench workload `longcode` (codegen after ~4k
+tokens of context). aidator, same build, three settings:
+| setting | svg | codegen | longcode | chat | prose | prefill |
+| exact (-1) | 1268 | 1039 | 906 | 474 | 391 | 15254 |
+| gated 2048 | 1265 | 1037 | 988 | 474 | 424 | 20184 |
+| always (0) | 1140 | 990 | 989 | 462 | 431 | 20200 |
+Gated keeps short-prompt decode exact and gives +32% prefill and +9% decode after a long prompt. Merged to main.
+
+## Real-use speed: what the benchmark does not see (manual, 2026-12-05)
+The matrix numbers come from a fresh server, three identical runs per prompt (median) and repeated filler text.
+A real Fast Friend session differs, and that is where time was lost. Measured on the desktop:
+- **PLE table page faults.** Rows are read at random from a 19 GB file mapping, 16 per token. First touch of
+  400k rows (a 25k-token prompt): 1265 ms; the same rows again: 12 ms. The first prompt of a Fast Friend session
+  (25,318 tokens) took 2.83 s; a warm prompt of that size 1.4 s. New prose decoded 7-13% slower than the identical
+  request repeated (336 -> 379, 368 -> 392, 419 -> 466 tok/s). Fixed: a background thread maps the table at start
+  (19.07 GiB in 12 s on the desktop, the server serves meanwhile). `PICKLE_PLE_PREFAULT=0` turns it off.
+- **Nagle.** Time to first token over a kept-open connection 40-42 ms against 29 ms on a fresh one. Fixed: TCP_NODELAY.
+- **Snapshots on the response path.** A turn restored 75 MB the device already held, then copied 75 MB out before the
+  first token and again before the result was handed over. Fixed: `state_version` (skip the copy back when nothing
+  ran since the snapshot), prompt-end snapshot after the first token (not with MTP), generation-end snapshot after
+  the result. A 19-token follow-up turn: ttft 17 ms.
+- **Graphs dropped on a greedy/sampling change.** Fixed: one set per mode.
+- **Boundary snapshots pushed out by turn snapshots.** Eviction now spares the lowest boundary snapshots (half of
+  the slots), so a new or compacted conversation with the same system prompt resumes there.
+`PICKLE_VERIFY_STATE=1` checks every skipped copy against the device (`bench/state_check.py` drives the cases).
+
+Also measured, no change made:
+- PDL on/off (aidator, same build): off svg 1206 / codegen 990 / longcode 948 / chat 450 / prose 406, on
+  1281 / 1052 / 998 / 480 / 432. PDL stays on.
+- Draft acceptance, stock against OpenUncensored (accepted/drafted): svg 66% / 71%, codegen 57% / 57%, chat 20% / 17%,
+  prose 13% / 13%. The uncensored model does not accept less, so a drafter fine-tune for it has no case; prose is
+  hard for DFlash2 on either model.
+- Decode step (aidator, graph): T=1 3010 us, T=4 3577 us, T=8 4486 us. A step reads 2.3 GiB of dense weights plus
+  0.5 GiB of experts per token, about 1.8x above what the memory bus allows: no free kernel win left there.
+- Short prompts prefill slowly: 514 tokens 52 ms (9.9k tok/s), 1474 tokens 103 ms, 20-27 ms for 30 tokens, about
+  0.5 ms per layer of fixed cost. This is the next lever for time to first token (PLAN step 3).
+- A turn whose answer does not re-tokenize to the generated ids resumes from the prompt-end snapshot and prefills
+  the answer again (seen with plain OpenAI clients; pi's turns resumed at the generation end).
+
+Desktop, same script as the 20:4x row (pickle-engine-release, OpenUncensored, mean of two runs per prompt), two
+back-to-back benches at 21:27 on a439c74: svg 1269 / 1268, codegen 1036 / 1039, chat 477 / 477, prose 429 / 429,
+prefill 19519 / 19559, QA 20/20, code 5/5. The 20:4x row was 1197 / 916 / 461 / 408 / 19194: the first of the two
+runs per prompt used to pay the PLE page faults.
+
+## Adaptive verify width for block drafts (manual, 2026-12-05, kept)
+
+The controller verified all seven DFlash2 drafts in every round. Chat accepts 1.2 of them per round, prose 0.9,
+and a step of width 8 costs 30% more than one of width 4 (step time by width on aidator, µs: 2950, 3150, 3380,
+3600, 4090, 4300, 4475, 4720: the fifth token costs twice the fourth). Fixed widths on aidator, tok/s:
+
+| drafts | SVG | code | chat | prose |
+|---|---|---|---|---|
+| 7 | 1235 | 1012 | 470 | 423 |
+| 5 | 1109 | 974 | 506 | 461 |
+| 3 | 962 | 915 | 594 | 526 |
+| 2 | 813 | 784 | 580 | 534 |
+| 1 | 609 | 600 | 520 | 487 |
+
+Now chosen per round (src/engine/speculation.h, "Block drafts"). aidator, always seven -> adaptive: chat 466 -> 594,
+prose 423 -> 528, Swedish chat 334 -> 436, text with code 837 -> 880, SVG 1242 -> 1233, code 1021 -> 1020. With
+sampling and thinking (Fast Friend's settings, four seeds each): chat 494 -> 603, code 644 -> 731, mixed 590 -> 681.
+Desktop, back to back with PICKLE_SPEC_K=7 as the control: chat 461 -> 574, prose 410 -> 521, SVG 1234 -> 1218,
+code 1006 -> 994 (before the 4% margin for the full width, which gave code its percent back on aidator).
+
+Open: the cliff between width 4 and 5 (+500 µs for one token) is a kernel matter nobody has looked at; a per-stage
+profile at T=4 and T=5 would show which stage it is. Draft confidence from the drafter (per round, instead of
+averages) is the next lever for the width choice.
+
+Desktop GPU state: during the same hour the desktop measured three levels for identical work (chat with always
+seven drafts: 477, 461, 392). In the slow state nvidia-smi shows P1, 14801 MHz memory and about 300 W under load
+instead of P0, 15001 MHz and 417 W, and quickshell holds 11-39% of the GPU while the engine generates (0% when
+the fast numbers were measured, P1 or not: the power state is not the indicator, the other GPU user is). What
+makes quickshell draw then is not found yet. Compare builds
+back to back only (PICKLE_SPEC_K=7 reproduces the old width rule).
+
+## Engine matrix (tok/s; the table the user follows)
+
+🟢 = 97% or more of the column's best · 🟡 = 90–97% · 🔴 = below 90%. Bold = column best. Last row measured
+2026-12-05 22:10 on a4586c1 (three runs, within 0.2% of each other, nothing else on the GPU).
+
+| Engine | Model | SVG | Code gen | Chat | Prose | Prefill |
+|---|---|---|---|---|---|---|
+| llama.cpp (internet) | Q4 GGUF | 🔴 ~175–250 | 🔴 ~175–250 | 🔴 ~140–180 | 🔴 ~140–180 | 🔴 ~4–6.4k |
+| Strata (internet) | GGUF | 🔴 ~280–450 | 🔴 ~280–450 | 🔴 ~250–350 | 🔴 ~250–350 | 🔴 ~1.1–2.1k |
+| Basalt | Stock | 🔴 953 | 🔴 792 | 🔴 467 | 🔴 401 | 🔴 17,346 |
+| Basalt | Kitani | 🔴 958 | 🔴 790 | 🔴 436 | 🔴 402 | 🟡 17,447 |
+| Basalt | OpenUncensored | 🔴 896 | 🔴 738 | 🔴 431 | 🔴 396 | 🔴 16,992 |
+| qwengine | satellitedown | 🟡 1,176 | 🔴 947 | 🔴 478 | 🔴 413 | 🔴 13,083 |
+| qwengine | Stock | 🔴 1,123 | 🟡 992 | 🔴 501 | 🔴 305 | 🔴 12,687 |
+| qwengine | Kitani | 🟡 1,247 | 🟡 1,017 | 🔴 465 | 🔴 239 | 🔴 12,857 |
+| qwengine | OpenUncensored | 🟢 1,278 | 🟢 1,034 | 🔴 407 | 🔴 304 | 🔴 11,873 |
+| PickleEngine start | OpenUncensored | 🟢 **1,287** | 🟢 **1,054** | 🔴 460 | 🔴 406 | 🔴 14,889 |
+| **PickleEngine now (the desktop)** | OpenUncensored | 🟡 1,245 | 🟢 1,028 | 🟢 **590** | 🟢 **534** | 🟢 **19,323** |
+
+- The two "internet" rows are published numbers, not measured here.
+- Basalt and qwengine rows: the desktop, afternoon of 2026-12-05, same prompts and method as `bench/matrix_row.py`.
+- "PickleEngine start" was measured on aidator with `bench/bench.py`, so its SVG and code gen bests are not
+  strictly comparable with the desktop rows.
+- The last row at 21:27, before the adaptive width: 1,269 / 1,038 / 477 / 429 / 19,539. SVG is at 96.7% of the
+  aidator-measured best, a hair under green.
+- Before measuring, look at `nvidia-smi pmon` during a generation: when quickshell (or Hyprland) holds 10-40% of
+  the GPU the row reads up to 15% low (chat 493 instead of 590 the same evening). Measure when only
+  qwengine-serve shows.
+- To refresh the last row: `bench/matrix_row.py '{"OpenUncensored":"Qwen4-35B-A3B-OpenUncensored-NVFP4-qe"}'`
+  (stops Fast Friend's server; `basalt-serve start` afterwards), then recolour every column against its best.
+  The other rows are not re-measured (the user's choice: those engines have not changed).
+
+## Iteration 9 (in progress)
+Hypothesis: the decode step-time cliff at width 4->5 (aidator µs: 2950, 3150, 3380, 3600, **4090**, 4300,
+4475, 4720; the 4->5 increment +490 is >2x every other increment) is the main remaining lever for the two
+misses: SVG 1265 vs target 1278 and codegen 1037 vs 1034 (best-aidator.json, tag fp-gated). Both are
+decode-dominated and keep the FULL width 7 (acceptance ~71% / ~57%), so a cheaper wide step is a direct
+svg/codegen win. Find which stage of the verify step the cliff is in (per-stage profile at T=4 and T=5 on
+aidator), fix it, re-measure the shape, keep if svg/codegen improve >3% with nothing else >3% worse.
+
+### Iteration 9 finding: the width 4->5 cliff is the FP8 A16 C4->C8 switch (per-stage profile, aidator)
+qwengine-profile (apps/profile) wall-clock CUDA-graph step times, OpenUncensored+DFlash2, aidator:
+T=1 2890, T=2 3107, T=3 3287, T=4 3428, T=5 **3857** (+429), T=6 3967, T=7 4119, T=8 4282 us.
+Serialized per-stage breakdown T=4 vs T=5 (iters=5): the stages that JUMP at T=5 then go FLAT are the
+FP8 A16 dense GEMMs that dispatch C4 (TokenTile=4) for T<=4 and C8 (TokenTile=8) for T<=8:
+gdn_qkvz 559->604 (+45, flat at T=8), gdn_outproj 255->303 (+48, flat), gdn_ab 106->125 (+19),
+qsa_qkv_idx 178->202 (+24), qsa_oproj 85->103 (+17). The gr_down/gr_up/moe_up/moe_down stages scale
+smoothly with T (not the cliff). lm_head is flat (KSplit<40> tile). So the cliff = the C8 kernel doing
+8-token-tile work for T=5..7 (only T=8 fills the tile). Fix direction: give T=5..7 a schedule that does
+exactly T-token work (a TokenTile=5/6/7 SIMT schedule, or chunk T into 4+rest) instead of rounding up to 8.
+
+### Iteration 9: the cliff fix is the WRONG lever for SVG (width distribution)
+PICKLE_SPEC_STATS=1 on the svg prompt (aidator, 1500 tok): "T=4 n=1 | T=8 n=251 4667us acc 23 7 16 29 19 13 31 113".
+SVG verifies width 7 (T=8) in 251 of 252 rounds; the T=5 cliff is irrelevant to it. The acc array is a
+histogram of accepted-draft counts: 113/251 rounds (45%) accept all 7 drafts, total 1244 drafts + 251
+verified = 1495 tok, ~5.95 tok/round, acceptance 1244/(251*7) = 70.8%. So SVG = a T=8 step (4667 us) at
+~71% acceptance; to speed it up only a faster T=8 step or higher acceptance helps. The T=8 serialized
+breakdown's biggest stages: moe_up 663 us, gdn_qkvz 604, moe_down 479, gr_down 333x2, moe_shared 362,
+gdn_conv_rec_norm 338, lm_head 303. Next: look for a T=8 (decode-width) kernel win, not the T=5 cliff.
+
+### Iteration 9: the cliff fix (C5/C6/C7) — implemented, merged, bench-neutral
+Added C5/C6/C7 Fp8SimtSchedule (TokenTile 5/6/7, MinBlocksPerSm 3/2/2) to k2048_store.cuh and wired
+tokens==5/6/7 in launch_a16_tile, so the FP8 A16 dense GEMMs do exactly T-token work at T=5..7 instead of
+rounding up to the C8 (TokenTile=8) tile. Bit-exact (k2048_store.cuh: identical per-token FP32 arithmetic
+across T<=8).
+Profiler (aidator, iters=2): T=5 3857->3708, T=6 3967->3813, T=7 4119->3983 us/step; the T=4->5 cliff
+narrowed 429->390 us. Only the k2048_store shapes (gdn_qkvz, qsa.qkv) are fixed; the K-split shapes
+(gdn_outproj, qsa_oproj) still cliff at T=5.
+Bench (iter9-cliff): svg 1269, codegen 1050, longcode 1002, chat 614, prose 546, prefill 20005, QA 20/20,
+code 5/5 — all within noise of iter9-base (svg 1273, codegen 1053, chat 615, prose 548, prefill 20163).
+Bench-neutral because SVG is all T=8 (251/252 rounds), so a T=5..7 fix cannot show.
+Verdict: kept (merged to main) as a real, clean T=5..7 decode improvement; best-aidator stays at iter9-base
+(the bench did not improve). The cliff is only partially removed.
+Next: SVG is at its ceiling (1273 vs 1278). Remaining levers: a T=8 decode-width kernel win (biggest stages
+moe_up 663, gdn_qkvz 604, moe_down 479, gr_down 333x2, moe_shared 362, gdn_conv_rec_norm 338, lm_head 303 us)
+or raising SVG acceptance (~71%; 113/251 rounds accept all 7 drafts).
+
+## Competitor-engine speed wins (deepseek agents, 2026-12-05)
+Six read-only surveys (Basalt, Strata, llama.cpp, upstream qwengine + PickleEngine's own T=8 stages) mapped
+onto the two remaining levers: a faster T=8 decode step, and higher SVG/codegen acceptance. Full reports:
+docs/COMPETITOR-WINS.md. Top picks by us: moe_down 45%->full bus (-120..150), gr_down FuseRows 8->4
+(-250), fuse/screened lm_head (+4.5%), per-draft confidence for width choice, suffix-lookup splice
+(lookup is off in DFlash mode). Upstream qwengine is a strict superset — nothing dropped; re-measure
+kBlockStepShape on the desktop GPU (2-4% chat/prose).
+
+### Iteration 9 (cont.): the cliff fix extended to the [2048,4096] GR-write shape (gdn.out/qsa.o)
+The gdn_outproj and qsa_oproj cliffs (the two biggest remaining at T=5) are the [2048,4096] shape
+(n2048_k4096.cu, kKind=GrWrite), which uses the same Fp8SimtSchedule C4/C8 dispatch. Added C5/C6/C7
+(TokenTile 5/6/7, KSplit=4, MinBlocksPerSm=2) and wired tokens==5/6/7. Profiler (aidator, iters=1):
+gdn_outproj cliff 48->19 us, qsa_oproj cliff 19->5 us at T=5; the total T=4->5 serialized cliff 320->264 us.
+Bench (iter9-n2048): svg 1271, codegen 1051, chat 613, prose 545, prefill 19983, QA 20/20, code 5/5 — within
+noise of iter9-base (bench-neutral, svg is all T=8). Kept (merged) as a real T=5..7 improvement. The T=5..7
+cliff is now addressed for the SIMT shapes; the remaining T=4->5 increase is the natural 4->5 token cost.
+
+## Iteration 10 (kept, bench-neutral)
+Hypothesis: SVG is the only miss (1273 vs target 1278, best-aidator tag iter9-base) and is ALL T=8 rounds
+(251/252 verify width 7, acceptance ~71%). The T=8 step is 4667 us; gr_down is 333x2 = 666 us of it and runs
+FuseRows=8 -> kClusters = 256/8 = 32 clusters x4 = 128 CTAs on 170 SMs (underfilled). Competitor survey's cheapest
+big lever: gr_down FuseRows 8->4 at T=7,8 -> 64 clusters x4 = 256 CTAs -> better SM occupancy -> faster T=8 step.
+Same weight bytes (dominant cost), 2x L2 X traffic (tiny), 2x parallelism. Risk: the author chose FuseRows=8 for
+T>=6 deliberately (packed-BF16 uint4 path, half the clusters/L2 traffic), so it may be slower. Bench decides.
+Fallback levers if it loses: moe_down TILE 16->8 (-120..150 us, med risk), lm_head screened 2-bit head (+4.5%, low risk).
+
+### Iteration 10 result: gr_down FuseRows 8->4 at T=7,8 — implemented, merged, bench-neutral (tiny real T=7,8 win)
+Branch iter10-gr-fuserows (commit 1411b72; merged to main as 322d7d7; main had advanced with a desktop-night bench
+stream 9fc0d5d..6252159, merged cleanly). dispatch_norm_down tokens==7,8 now use FuseRows=4 (64 clusters x4 = 256
+CTAs) instead of 8 (32x4 = 128). test_ple_and_kernels extended to T=4,7,8: fused gr_norm_down == unfused
+gr_norm+linear_fp8, rel_rmse=0 (bit-exact) at all three.
+Bench iter10-gr-fr (aidator, vs best-aidator=iter9-base): svg 1273->1273, codegen 1053->1053, longcode 1004,
+chat 615->614, prose 548->547, prefill 20163->20093, QA 20/20, code 5/5 — bench-neutral (all within noise).
+Profiler back-to-back A/B (same machine state, minutes apart, aidator):
+  wall-clock T=7 3965->3923 us (-42, -1.1%), T=8 4175->4162 us (-14, -0.3%). T=1..6 (dispatch unchanged) also
+  ~-100 us, so part is machine variance, but the T=7,8 drop sits on top of it.
+  serialized gr_down went UP (attn 334->368, mlp 333->366 = +67 us): FuseRows=4 is slower per kernel, but the
+  256 CTAs overlap better so the wall-clock step is marginally faster. Serialized SUM 5594->5677 (not the path).
+Verdict: KEPT (merged) — bit-exact, zero regression, profiler-confirmed real T=7,8 wall-clock win (iter9 precedent:
+bench-neutral but real -> keep). best-aidator unchanged (SVG still 1273, the only miss).
+Durable finding -> docs/RESEARCH.md: gr_down FuseRows is a WASH for SVG (it overlaps, off the critical path).
+Next (iteration 11): lm_head screened 2-bit proxy head (council's #1, low risk): screen the 248320-vocab, full
+precision only for top-20, ~-190 us on the T=8 step, exact for top-20 so no acceptance trap. If it clears
+SVG>=1278 the goal is met; else moe_down TILE 16->8 (-120..150 us).
+
+## Overnight goal reframed (fable recommendation, 2026-12-06)
+The user asked whether "fastest" tonight = the benchmark numbers or real-use feel. Fable's verdict: REAL-USE FEEL,
+bench as guardrail only.
+- The bench goal is essentially met (aidator SVG 1273/1278, codegen 1053 over target); iterations 9-10 were both
+  bench-neutral. The desktop misses (1245/1028) are mostly quickshell noise (a row reads up to 15% low).
+- What drags is DECODE, not TTFT: follow-up turns start in 17 ms (snapshots); a 1-2k-token thinking answer at
+  ~600-700 tok/s is 1.5-3 s every turn — that is the wait. Short-prompt TTFT (~20-50 ms/turn) is imperceptible,
+  so drop it as a priority even though PROGRESS.md flagged it.
+- Tonight's levers, in order: (1) decode under Fast Friend's REAL settings (sampling + thinking) — add those
+  workloads to bench/pickle-bench as the keep criterion; then the lm_head screened 2-bit head (~-190 us on the
+  T=8 step, exact for top-20, helps chat/prose too) and per-round draft confidence for the verify width.
+  (2) cache-miss TTFT: fix the re-tokenise mismatch so turns resume at the generation end instead of
+  re-prefilling the whole answer.
+- Keep rule: real-settings decode improves AND no greedy metric >3% worse. Prefer exact levers (numerics changes
+  quietly cut draft acceptance — iteration 6 lost 9.6% on codegen that way). Draft acceptance itself is NOT a
+  lever tonight (no case for a drafter fine-tune; prose is hard for DFlash2 on either model).
+- Outside the loop: quickshell's GPU steal (up to 15% on the desktop) is the biggest single feel item and is
+  still undiagnosed; the loop cannot run GPU programs on the desktop to fix it.

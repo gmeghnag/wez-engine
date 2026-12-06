@@ -1,0 +1,11 @@
+{
+ "qa": 20,
+ "code": 5,
+ "svg": 1206,
+ "codegen": 1022,
+ "longcode": 1056,
+ "chat": 655,
+ "prose": 592,
+ "prefill": 20085,
+ "tag": "upstream-sync"
+}

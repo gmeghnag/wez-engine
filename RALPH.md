@@ -1,0 +1,48 @@
+# Goal: PickleEngine, research-driven improvement loop (runs until the user stops it)
+
+PickleEngine (this repo, started from qwengine) must become the fastest Qwen4-35B-A3B engine on the RTX 5090
+on EVERY metric at once: SVG >= 1278, code gen >= 1034, chat >= 501, prose >= 413, prefill >= 17447 tok/s,
+while keeping quality (QA >= 19/20, code >= 4/5) and greedy output correctness. Targets: docs/RESEARCH.md.
+The greedy bench is the GUARDRAIL, not the prize: the user feels decode under Fast Friend's real settings
+(sampling + thinking, ~600-730 tok/s, not the greedy 1028), and the desktop "misses" are mostly quickshell
+noise. Primary target = real-settings decode; keep a change only if it improves that with no greedy metric >3% worse.
+
+Each iteration:
+1. Read docs/RESEARCH.md, PROGRESS.md and results/best.json. Pick ONE concrete hypothesis for the weakest metric
+   (the greedy bench is essentially met - aidator SVG 1273/1278, codegen over target; the desktop misses are
+   mostly quickshell noise. Aim at decode under sampling+thinking, the way Fast Friend actually runs; the greedy
+   bench is the guardrail). Research it: read the relevant code in this repo and in the reference engines
+   (Basalt ~/Work/basalt-test/src, Strata and llama.cpp checkouts in ~/Work/engine-refs), use FREE DeepSeek help
+   first and generously: several deepseek_agent calls in parallel (they read files and run commands) and deepseek_swarm
+   for many text tasks (accounts ["personal","teacher"]). Claude/Fable cost the user money: at most ONE claude_agent or
+   fable_plan call per iteration, only for hard CUDA design or verification that DeepSeek agents could not do.
+2. Implement it on a git branch. Keep changes small and correct.
+3. Measure with `bench/pickle-bench <short-tag>` (bash timeout 2400 s). It builds and benchmarks on aidator, the second
+   RTX 5090 (ssh aidator1), and compares with results/best-aidator.json; if aidator is unreachable it runs here and
+   compares with results/best.json. Compare numbers only within one machine.
+4. Keep it only if quality holds and the target metric improves without making another metric >3% worse:
+   merge to main, update that machine's best file (copy the new numbers), commit, `git push`. Otherwise drop the branch.
+5. Append to PROGRESS.md: hypothesis, change, numbers before/after, kept or dropped, and the next idea.
+   Also add durable findings to docs/RESEARCH.md.
+
+Second track (user request 2026-12-06): context beyond 256K. Read "Context beyond 256K" in docs/RESEARCH.md
+first; tools are in tools/ramkv/. Work it in this order, one hypothesis per iteration like the main track:
+(a) make block scoring/selection in indexer.cu faster and exact at depth (it costs +10% step time at 250K and
++39% at 500K; this also speeds up today's long sessions, so it counts for the primary target). Measure with
+`qwengine-profile --ctx 524288 --kv4 --pos <60000|250000|500000>`; keep only if selections stay bit-identical
+(compare QW_SEL_DUMP output before/after) and no greedy metric gets >3% worse.
+(b) then the RAM tier for old KV (design in RESEARCH.md), behind a flag, default off until it is bit-exact against
+the all-VRAM path at 250K and costs < 2% per step. (c) then a real-text quality check past 256K (plant facts
+early in a 400K+ prompt and ask for them). Alternate with the main track; do not drop the main track for this.
+
+Hard rule: this computer's GPU runs YOUR OWN model server (port 8090). Never stop it, never run qwengine-serve,
+profilers or other GPU programs here. EVERY GPU program runs on aidator, also tiny test kernels and
+layout dumps: `bench/on-aidator '<cmd>'` (syncs the repo there and runs it; `--file x.cu` copies a scratch file to
+~/scratch/ first), e.g. `bench/on-aidator --file /tmp/t.cu 'nvcc -arch=sm_120a ~/scratch/t.cu -o ~/scratch/t && ~/scratch/t'`.
+Builds for benchmarks: bench/pickle-bench (also on aidator). Never run nvcc output, servers or profilers locally.
+
+Context is limited: early in the iteration append '## Iteration N (in progress)' with your hypothesis to PROGRESS.md,
+and update it after each milestone (commit hashes, numbers), so nothing is lost if the session ends. Read big files in
+parts or let a deepseek_agent read them and report only what matters.
+
+Never write RALPH: DONE. The user stops the loop with `touch .ralph/stop`.
