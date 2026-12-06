@@ -1,0 +1,49 @@
+{
+  "tag": "wezgine-wz06-g1.25",
+  "model": "qwen4-35b-a3b",
+  "runs": 3,
+  "presence_penalty": 0.0,
+  "qa": 20,
+  "qa_total": 20,
+  "code": 5,
+  "code_total": 5,
+  "svg": 1225.9,
+  "svg_tokens": 1500,
+  "svg_all": [
+    1229.6,
+    1225.9,
+    1223.4
+  ],
+  "codegen": 1061.6,
+  "codegen_tokens": 1200,
+  "codegen_all": [
+    1057.8,
+    1062.5,
+    1061.6
+  ],
+  "chat": 630.5,
+  "chat_tokens": 359,
+  "chat_all": [
+    627.4,
+    630.5,
+    632.8
+  ],
+  "prose": 567.5,
+  "prose_tokens": 882,
+  "prose_all": [
+    565.8,
+    567.5,
+    568.0
+  ],
+  "longcode": 1016.5,
+  "longcode_tokens": 1200,
+  "longcode_all": [
+    1016.5,
+    1016.9,
+    1005.3
+  ],
+  "prefill": 21083,
+  "prefill_tokens": 16048,
+  "prefill_ttft_s": 0.761,
+  "mem_clock": "13801 MHz"
+}

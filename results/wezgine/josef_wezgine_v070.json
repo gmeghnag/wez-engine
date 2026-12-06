@@ -1,0 +1,49 @@
+{
+  "tag": "wezgine-v070-575w",
+  "model": "Qwen4-35B-A3B-OpenUncensored-NVFP4",
+  "runs": 3,
+  "presence_penalty": 0.0,
+  "qa": 20,
+  "qa_total": 20,
+  "code": 4,
+  "code_total": 5,
+  "svg": 951.3,
+  "svg_tokens": 1500,
+  "svg_all": [
+    938.6,
+    951.3,
+    953.5
+  ],
+  "codegen": 858.5,
+  "codegen_tokens": 1200,
+  "codegen_all": [
+    839.4,
+    858.5,
+    859.2
+  ],
+  "chat": 447.2,
+  "chat_tokens": 430,
+  "chat_all": [
+    435.5,
+    447.4,
+    447.2
+  ],
+  "prose": 388.6,
+  "prose_tokens": 859,
+  "prose_all": [
+    382.1,
+    388.6,
+    389.1
+  ],
+  "longcode": 693.3,
+  "longcode_tokens": 1200,
+  "longcode_all": [
+    880.0,
+    691.0,
+    693.3
+  ],
+  "prefill": 1032985,
+  "prefill_tokens": 16034,
+  "prefill_ttft_s": 0.016,
+  "mem_clock": "13801 MHz"
+}
