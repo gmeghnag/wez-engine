@@ -507,6 +507,13 @@ void ModelRuntime::prefill_chunk(const int32_t* tokens, int32_t T, bool has_next
         prof.mark_end(stream_, "chunk_total");
         prof.flush();
     }
+    if (io.mrope_pos != nullptr) {
+        // mRoPE delta of the prefix [0, p0 + T): a snapshot taken by after_chunk records the
+        // delta of its own prefix (the prompt's final delta is only known after the last chunk).
+        const int32_t last = p0 + T - 1;
+        rope_delta_ = std::max({vision->mrope_t[last], vision->mrope_h[last], vision->mrope_w[last]}) +
+                      1 - (p0 + T);
+    }
     position_ += T;
     last_rows_ = T;
     if (hooks && hooks->after_chunk) {
