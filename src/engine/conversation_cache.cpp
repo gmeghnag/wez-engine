@@ -57,19 +57,32 @@ ConversationCache::Parked* ConversationCache::find(std::uint64_t id) noexcept {
     return nullptr;
 }
 
-ConversationCache::Match ConversationCache::best_match(std::span<const std::int32_t> prompt) const {
-    Match best;
+ParkedMatch match_parked(std::span<const ParkedCandidate> candidates,
+                         std::span<const std::int32_t> prompt,
+                         std::span<const VisionSpan> prompt_vision) {
+    ParkedMatch best;
     std::vector<std::int32_t> positions;
-    for (const Parked& c : parked_) {
-        const std::size_t lcp = common_prefix(c.seq, prompt);
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        const ParkedCandidate& c = candidates[i];
+        const std::size_t lcp    = reusable_prefix(c.seq, c.vision, prompt, prompt_vision);
         positions.clear();
         for (const auto& e : c.entries) positions.push_back(e.position);
         const auto index = select_snapshot(positions, lcp, prompt.size());
         if (index && positions[*index] > best.position) {
-            best = Match{c.id, positions[*index]};
+            best = ParkedMatch{i, *index, positions[*index]};
         }
     }
     return best;
+}
+
+ConversationCache::Match ConversationCache::best_match(
+    std::span<const std::int32_t> prompt, std::span<const VisionSpan> prompt_vision) const {
+    std::vector<ParkedCandidate> candidates;
+    candidates.reserve(parked_.size());
+    for (const Parked& c : parked_) candidates.push_back(ParkedCandidate{c.seq, c.vision, c.entries});
+    const ParkedMatch m = match_parked(candidates, prompt, prompt_vision);
+    if (m.position <= 0) return Match{};
+    return Match{parked_[m.index].id, m.position};
 }
 
 void ConversationCache::release_chunks(std::vector<std::unique_ptr<PinnedHostBuffer>>& chunks) {
@@ -131,6 +144,7 @@ void ConversationCache::reserve(const model::ModelRuntime& rt, const SessionStor
 
 std::optional<std::uint64_t> ConversationCache::park(model::ModelRuntime& rt, SessionStore& store,
                                                      std::vector<std::int32_t>& seq,
+                                                     std::vector<VisionSpan>& seq_vision,
                                                      std::size_t prompt_len,
                                                      std::uint64_t protect) {
     const auto t0             = Clock::now();
@@ -170,6 +184,7 @@ std::optional<std::uint64_t> ConversationCache::park(model::ModelRuntime& rt, Se
     Parked c;
     c.id         = next_id_++;
     c.seq        = std::move(seq);
+    c.vision     = std::move(seq_vision);
     c.prompt_len = prompt_len;
     c.kv_tokens  = tokens;
     c.chunks     = std::move(chunks);
@@ -199,22 +214,24 @@ std::optional<std::uint64_t> ConversationCache::park(model::ModelRuntime& rt, Se
 std::optional<std::int32_t> ConversationCache::prepare(model::ModelRuntime& rt,
                                                        SessionStore& store,
                                                        std::vector<std::int32_t>& seq,
+                                                       std::vector<VisionSpan>& seq_vision,
                                                        std::span<const std::int32_t> prompt,
+                                                       std::span<const VisionSpan> prompt_vision,
                                                        bool allow_reuse,
                                                        std::size_t last_prompt_len) {
-    const std::size_t lcp     = common_prefix(seq, prompt);
+    const std::size_t lcp     = reusable_prefix(seq, seq_vision, prompt, prompt_vision);
     const std::int32_t cur    = allow_reuse ? store.best_position(lcp, prompt.size()) : 0;
     const std::int32_t newest = store.newest_position().value_or(0);
     const bool extends        = allow_reuse && lcp >= last_prompt_len;
     const bool want_park      = !seq.empty() && !extends && newest - cur >= kMinParkTokens;
-    const Match pre           = allow_reuse ? best_match(prompt) : Match{};
+    const Match pre           = allow_reuse ? best_match(prompt, prompt_vision) : Match{};
     if (!want_park && pre.position <= cur) return std::nullopt;
 
     const auto t0             = Clock::now();
     std::uint64_t resident_id = 0;  // parked now; its KV rows are still on the GPU
     if (want_park) {
         // The conversation the prompt switches to is never evicted to make room.
-        const auto id = park(rt, store, seq, last_prompt_len,
+        const auto id = park(rt, store, seq, seq_vision, last_prompt_len,
                              pre.position > cur ? pre.id : 0);
         if (id) {
             resident_id = *id;
@@ -224,6 +241,7 @@ std::optional<std::int32_t> ConversationCache::prepare(model::ModelRuntime& rt,
     }
     store.clear();
     seq.clear();
+    seq_vision.clear();
 
     Parked* target         = nullptr;
     std::int32_t position  = 0;
@@ -240,9 +258,11 @@ std::optional<std::int32_t> ConversationCache::prepare(model::ModelRuntime& rt,
         rt.kv_prefix_from_host(position, target->kv_tokens, chunk_pointers(target->chunks),
                                kChunkBytes);
     }
-    if (target->id != resident_id && common_prefix(target->seq, prompt) >= target->prompt_len) {
+    if (target->id != resident_id &&
+        reusable_prefix(target->seq, target->vision, prompt, prompt_vision) >= target->prompt_len) {
         // The prompt continues the parked conversation: it becomes the current sequence again.
-        seq = std::move(target->seq);
+        seq        = std::move(target->seq);
+        seq_vision = std::move(target->vision);
         for (auto& b : store.adopt(std::move(target->entries))) spare_.push_back(std::move(b));
         release_chunks(target->chunks);
         parked_.erase(parked_.begin() + (target - parked_.data()));
@@ -255,7 +275,7 @@ std::optional<std::int32_t> ConversationCache::prepare(model::ModelRuntime& rt,
     for (SessionStore::Entry& e : target->entries) {
         if (e.position != position) continue;
         e.last_use = ++clock_;
-        rt.restore_from(e.buffer->data(), e.position, e.history);
+        SessionStore::restore_entry(rt, e);
         break;
     }
     target->last_use = ++clock_;

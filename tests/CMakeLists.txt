@@ -55,3 +55,10 @@ target_link_libraries(test_vision PRIVATE
   qwengine_core
   CUDA::cudart)
 add_test(NAME vision COMMAND test_vision)
+
+add_executable(test_conversation_vision test_conversation_vision.cpp)
+qwengine_internal_includes(test_conversation_vision)
+target_link_libraries(test_conversation_vision PRIVATE
+  qwengine_engine
+  CUDA::cudart)
+add_test(NAME conversation_vision COMMAND test_conversation_vision)

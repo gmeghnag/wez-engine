@@ -42,6 +42,27 @@ inline constexpr std::int32_t kSnapshotInterval = 16384;
 [[nodiscard]] std::size_t common_prefix(std::span<const std::int32_t> a,
                                         std::span<const std::int32_t> b) noexcept;
 
+// One image of a sequence: its run of <|image_pad|> tokens [offset, offset + count) and the
+// FNV-1a hash of the image bytes. Two different images produce the same placeholder tokens, so
+// a token prefix alone cannot tell whether the KV of an image may be reused.
+struct VisionSpan {
+    std::int32_t offset = 0;
+    std::int32_t count  = 0;
+    std::uint64_t hash  = 0;
+};
+
+// Clips a token-level common prefix `lcp` of two sequences at the first image where they differ
+// (offset, size or hash), or where only one of them has an image. Spans are in token order.
+[[nodiscard]] std::size_t vision_safe_prefix(std::size_t lcp, std::span<const VisionSpan> a,
+                                             std::span<const VisionSpan> b) noexcept;
+
+// Prefix of `prompt` whose state a cached sequence `seq` holds: the common token prefix,
+// clipped by vision_safe_prefix.
+[[nodiscard]] std::size_t reusable_prefix(std::span<const std::int32_t> seq,
+                                          std::span<const VisionSpan> seq_vision,
+                                          std::span<const std::int32_t> prompt,
+                                          std::span<const VisionSpan> prompt_vision) noexcept;
+
 // Index of the snapshot to restore (largest position <= min(lcp - 1, prompt_len - 1), position
 // > 0), or nullopt.
 [[nodiscard]] std::optional<std::size_t> select_snapshot(std::span<const std::int32_t> positions,
@@ -52,7 +73,8 @@ public:
     explicit SessionStore(std::uint32_t slots) : slots_(slots) {}
 
     struct Entry {
-        std::int32_t position = 0;
+        std::int32_t position   = 0;
+        std::int32_t rope_delta = 0;
         io::NgramHistory history{};
         std::uint64_t last_use = 0;
         // ModelRuntime::state_version() when the device last equalled this snapshot (taken or
@@ -64,6 +86,17 @@ public:
     // Restores into `rt` the best snapshot for a prompt (see the reuse rule); returns the restored
     // position or 0 when none applies (the caller then resets the sequence).
     std::int32_t restore_best(model::ModelRuntime& rt, std::size_t lcp, std::size_t prompt_len);
+
+    // Puts one snapshot back into a runtime: device state, position, n-gram history and the
+    // mRoPE delta its sequence decodes with (nonzero once an image was prefilled; decode uses
+    // position + delta, so a restore without it would rotate every later token wrongly).
+    // A template so that host-only tests can drive it with a recording fake.
+    template <class Runtime>
+    static void restore_entry(Runtime& rt, const Entry& entry, bool device_current = false) {
+        rt.restore_from(entry.buffer ? entry.buffer->data() : nullptr, entry.position,
+                        entry.history, device_current);
+        rt.set_rope_delta(entry.rope_delta);
+    }
 
     // Snapshots the runtime at rt.position() (> 0). Replaces a snapshot at the same position;
     // otherwise uses a free slot (pinned buffer allocated lazily) or evicts one (see

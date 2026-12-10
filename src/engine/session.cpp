@@ -26,6 +26,29 @@ std::size_t common_prefix(std::span<const std::int32_t> a,
     return i;
 }
 
+std::size_t vision_safe_prefix(std::size_t lcp, std::span<const VisionSpan> a,
+                              std::span<const VisionSpan> b) noexcept {
+    const std::size_t shared = std::min(a.size(), b.size());
+    for (std::size_t i = 0; i < shared; ++i) {
+        const std::size_t sa = static_cast<std::size_t>(a[i].offset);
+        const std::size_t sb = static_cast<std::size_t>(b[i].offset);
+        if (sa >= lcp && sb >= lcp) return lcp;
+        if (a[i].offset != b[i].offset || a[i].count != b[i].count || a[i].hash != b[i].hash) {
+            return std::min(lcp, std::min(sa, sb));
+        }
+    }
+    if (a.size() > shared) lcp = std::min(lcp, static_cast<std::size_t>(a[shared].offset));
+    if (b.size() > shared) lcp = std::min(lcp, static_cast<std::size_t>(b[shared].offset));
+    return lcp;
+}
+
+std::size_t reusable_prefix(std::span<const std::int32_t> seq,
+                            std::span<const VisionSpan> seq_vision,
+                            std::span<const std::int32_t> prompt,
+                            std::span<const VisionSpan> prompt_vision) noexcept {
+    return vision_safe_prefix(common_prefix(seq, prompt), seq_vision, prompt_vision);
+}
+
 std::optional<std::size_t> select_snapshot(std::span<const std::int32_t> positions,
                                            std::size_t lcp, std::size_t prompt_len) {
     if (lcp == 0 || prompt_len == 0) return std::nullopt;
@@ -104,7 +127,7 @@ std::int32_t SessionStore::restore_best(model::ModelRuntime& rt, std::size_t lcp
             device_current = false;
         }
     }
-    rt.restore_from(entry.buffer->data(), entry.position, entry.history, device_current);
+    restore_entry(rt, entry, device_current);
     entry.state_version = rt.state_version();
     return entry.position;
 }
@@ -180,6 +203,7 @@ bool SessionStore::take(model::ModelRuntime& rt) {
     }
     rt.snapshot_to(target->buffer->data());
     target->position      = position;
+    target->rope_delta    = rt.rope_delta();
     target->history       = rt.ngram_history();
     target->last_use      = ++clock_;
     target->state_version = rt.state_version();

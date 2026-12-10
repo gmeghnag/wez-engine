@@ -17,6 +17,11 @@
 // (parked KV chunks and snapshot buffers plus pooled free ones), least recently used
 // conversation evicted first. Free KV chunks and snapshot buffers are pooled (snapshot buffers
 // refill the SessionStore after a park) so steady-state switching allocates no pinned memory.
+//
+// Images: every sequence (current and parked) carries its VisionSpans, and every snapshot its
+// mRoPE delta. A prompt matches a sequence only up to the first image whose hash (or place)
+// differs (reusable_prefix), so two conversations that differ only in an image never share the
+// image's KV; a restore puts the snapshot's delta back (SessionStore::restore_entry).
 
 #include "core/arena.h"
 #include "engine/session.h"
@@ -35,6 +40,25 @@ class ModelRuntime;
 
 namespace qwengine::engine {
 
+// A parked conversation as best-match sees it (host-only; see match_parked).
+struct ParkedCandidate {
+    std::span<const std::int32_t> seq;
+    std::span<const VisionSpan> vision;
+    std::span<const SessionStore::Entry> entries;
+};
+
+struct ParkedMatch {
+    std::size_t index     = 0;  // into the candidates
+    std::size_t entry     = 0;  // into candidates[index].entries
+    std::int32_t position = 0;  // 0: no candidate applies
+};
+
+// The parked conversation whose snapshot restores the longest prefix of `prompt` (snapshot
+// position strictly below the vision-safe common prefix, see select_snapshot).
+[[nodiscard]] ParkedMatch match_parked(std::span<const ParkedCandidate> candidates,
+                                       std::span<const std::int32_t> prompt,
+                                       std::span<const VisionSpan> prompt_vision);
+
 class ConversationCache {
 public:
     static constexpr std::size_t kChunkBytes     = std::size_t(32) << 20;
@@ -43,16 +67,19 @@ public:
     explicit ConversationCache(std::size_t budget_bytes) : budget_(budget_bytes) {}
 
     // Runs before the SessionStore reuse of a new prompt. `seq`/`store` hold the current
-    // sequence, `last_prompt_len` the length of the prompt that started it. Returns
+    // sequence (`seq_vision` its images), `last_prompt_len` the length of the prompt that started
+    // it, `prompt_vision` the images of the new prompt. Returns
     //  - a position p > 0: a parked conversation's state at p was restored into `rt` (store and
     //    seq are empty; prefill from p),
     //  - 0: the caller resets the sequence (store and seq are empty),
     //  - nullopt: apply the normal SessionStore reuse to `seq`/`store` (which may now hold a
-    //    parked conversation that the prompt continues).
+    //    parked conversation that the prompt continues; `seq_vision` then holds its images).
     std::optional<std::int32_t> prepare(model::ModelRuntime& rt, SessionStore& store,
                                         std::vector<std::int32_t>& seq,
-                                        std::span<const std::int32_t> prompt, bool allow_reuse,
-                                        std::size_t last_prompt_len);
+                                        std::vector<VisionSpan>& seq_vision,
+                                        std::span<const std::int32_t> prompt,
+                                        std::span<const VisionSpan> prompt_vision,
+                                        bool allow_reuse, std::size_t last_prompt_len);
 
     // Between requests: grows the pools so that parking the current sequence later is only a
     // device-to-host copy (no pinned allocation on the next request's critical path). Skipped
@@ -72,6 +99,7 @@ private:
     struct Parked {
         std::uint64_t id = 0;
         std::vector<std::int32_t> seq;
+        std::vector<VisionSpan> vision;  // images of `seq`, in token order
         std::size_t prompt_len = 0;
         std::int32_t kv_tokens = 0;  // KV rows < kv_tokens (page-rounded) are in `chunks`
         std::vector<std::unique_ptr<PinnedHostBuffer>> chunks;
@@ -85,9 +113,11 @@ private:
         std::int32_t position = 0;
     };
 
-    [[nodiscard]] Match best_match(std::span<const std::int32_t> prompt) const;
+    [[nodiscard]] Match best_match(std::span<const std::int32_t> prompt,
+                                   std::span<const VisionSpan> prompt_vision) const;
     std::optional<std::uint64_t> park(model::ModelRuntime& rt, SessionStore& store,
-                                      std::vector<std::int32_t>& seq, std::size_t prompt_len,
+                                      std::vector<std::int32_t>& seq,
+                                      std::vector<VisionSpan>& seq_vision, std::size_t prompt_len,
                                       std::uint64_t protect);
     bool evict_lru(SessionStore& store, std::uint64_t protect);
     void release_chunks(std::vector<std::unique_ptr<PinnedHostBuffer>>& chunks);
