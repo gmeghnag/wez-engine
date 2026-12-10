@@ -75,6 +75,12 @@ void test_vision_safe_prefix() {
     const std::vector<VisionSpan> bigger{VisionSpan{kImageOffset, kImageTokens * 4, kHashRed}};
     require(vision_safe_prefix(lcp, red, bigger) == std::size_t(kImageOffset),
             "different token count: clipped");
+    // Hash 0 means "no identity" (uncached): it never matches, not even another hash 0.
+    const auto unknown = image(0);
+    require(reusable_prefix(seq, unknown, again, unknown) == std::size_t(kImageOffset),
+            "hash 0 on both sides: clipped at the image");
+    require(reusable_prefix(seq, unknown, again, red) == std::size_t(kImageOffset),
+            "hash 0 vs a real hash: clipped at the image");
     std::cout << "  vision_safe_prefix ok\n";
 }
 

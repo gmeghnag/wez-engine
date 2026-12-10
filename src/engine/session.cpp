@@ -33,7 +33,9 @@ std::size_t vision_safe_prefix(std::size_t lcp, std::span<const VisionSpan> a,
         const std::size_t sa = static_cast<std::size_t>(a[i].offset);
         const std::size_t sb = static_cast<std::size_t>(b[i].offset);
         if (sa >= lcp && sb >= lcp) return lcp;
-        if (a[i].offset != b[i].offset || a[i].count != b[i].count || a[i].hash != b[i].hash) {
+        // Hash 0 is "no identity" (uncached): such an image never matches, not even itself.
+        if (a[i].offset != b[i].offset || a[i].count != b[i].count || a[i].hash != b[i].hash ||
+            a[i].hash == 0) {
             return std::min(lcp, std::min(sa, sb));
         }
     }

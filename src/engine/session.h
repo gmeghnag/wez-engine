@@ -53,6 +53,7 @@ struct VisionSpan {
 
 // Clips a token-level common prefix `lcp` of two sequences at the first image where they differ
 // (offset, size or hash), or where only one of them has an image. Spans are in token order.
+// A hash of 0 ("uncached", no identity) never matches, not even another hash of 0.
 [[nodiscard]] std::size_t vision_safe_prefix(std::size_t lcp, std::span<const VisionSpan> a,
                                              std::span<const VisionSpan> b) noexcept;
 
