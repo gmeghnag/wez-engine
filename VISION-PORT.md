@@ -40,15 +40,20 @@ three-way merge: base = qwengine `8123f93`, ours = wez `cc4de7a`, theirs = PR #1
   the reusable prefix is clipped at the first image that differs (`engine::reusable_prefix`,
   the same rule as PR #1's inline clip, now shared by the session store and the cache:
   `best_match`, the resume check and the "extends the last prompt" check).
+  One rule is stricter than PR #1: an image hash of 0 ("uncached", no identity) never
+  matches, not even another 0.
 - **`rope_delta` travels with every snapshot.** PR #1 adds it to `SessionStore::Entry`; parked
   conversations move those entries, so they keep it. Every restore now goes through
   `SessionStore::restore_entry`, which sets it back, including the conversation-cache restore
   (PR #1's single store had only one restore site).
 - **`rope_delta` is updated after every prefill chunk** (`ModelRuntime::prefill_chunk`), not only
   at the end of the prompt. Snapshots are taken at chunk boundaries during prefill; with the
-  end-only update they recorded the delta of the *previous* sequence, which a later restore at
-  that boundary would have put back. At the end of the prompt the per-chunk value equals the
-  frontend's `mrope_delta`.
+  end-only update they recorded the delta the runtime had when the prefill started (0, or that
+  of the restored prefix), not the delta of their own prefix. Today no path consumes that value
+  (a snapshot past an image is only restored for a prompt with the same image, whose prefill
+  sets the delta again), so this keeps every snapshot self-consistent rather than fixing an
+  observed bug. At the end of the prompt the per-chunk value equals the frontend's
+  `mrope_delta`.
 - `StepInDev` keeps a 16-byte multiple with `rope_delta` + 3 pad words (wez's struct has no
   `ple_history`).
 - Not changed (as in PR #1): the MTP drafter runs on plain 1D positions, and the DFlash draft is
